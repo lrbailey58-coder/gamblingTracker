@@ -689,7 +689,10 @@ class FrontendViewsTests(TestCase):
         response = self.client.get(reverse('login'))
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertTemplateUsed(response, 'registration/login.html')
-        self.assertContains(response, 'Gambling Finance Tracker')
+        self.assertContains(response, "<title>Login | Linwood's Gambling Tracker</title>")
+        self.assertContains(response, "Linwood's Gambling Tracker")
+        self.assertContains(response, 'href="/"')
+        self.assertContains(response, 'Back to Dashboard')
         self.assertContains(response, 'csrfmiddlewaretoken')
 
     def test_dashboard_renders_for_authenticated_user(self):
@@ -699,6 +702,8 @@ class FrontendViewsTests(TestCase):
         self.assertTemplateUsed(response, 'tracker/dashboard.html')
         self.assertTrue(response.context['is_authenticated'])
         self.assertEqual(response.context['username'], 'dashboarduser')
+        self.assertContains(response, "<title>Linwood's Gambling Tracker</title>")
+        self.assertContains(response, "<span>Linwood's Gambling Tracker</span>")
         self.assertContains(response, 'data-authenticated="true"')
         self.assertContains(response, 'Logged in as')
         self.assertContains(response, 'dashboarduser')

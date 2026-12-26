@@ -445,6 +445,67 @@
     });
   }
 
+  const GRAPH_COLORS = {
+    positiveLine: '#198754',
+    negativeLine: '#dc3545',
+    positiveFill: 'rgba(25, 135, 84, 0.15)',
+    negativeFill: 'rgba(220, 53, 69, 0.15)',
+  };
+
+  /**
+   * Build a vertical CanvasGradient pinned exactly to the $0.00 pixel on the Y-axis.
+   *
+   * Because CanvasGradient stops are evaluated in pixel space along the vertical
+   * chart area, placing two hard color stops at `zeroRatio` (green -> red) makes
+   * every line segment crossing y = 0 switch colors at the exact zero-crossing
+   * pixel without inserting any synthetic zero-crossing data points.
+   */
+  function buildZeroSplitLineStroke(context) {
+    const { ctx, chartArea, scales } = context.chart;
+    const yScale = scales?.y;
+
+    // Chart.js invokes scriptable options once before layout completes.
+    if (!chartArea || !yScale) {
+      return GRAPH_COLORS.positiveLine;
+    }
+
+    const chartHeight = chartArea.bottom - chartArea.top;
+    if (chartHeight <= 0) {
+      return GRAPH_COLORS.positiveLine;
+    }
+
+    const zeroPixel = yScale.getPixelForValue(0);
+    const zeroRatio = (zeroPixel - chartArea.top) / chartHeight;
+
+    // Entire visible Y-axis is below $0.00 -> solid red stroke.
+    if (zeroRatio <= 0) {
+      return GRAPH_COLORS.negativeLine;
+    }
+    // Entire visible Y-axis is at or above $0.00 -> solid green stroke.
+    if (zeroRatio >= 1) {
+      return GRAPH_COLORS.positiveLine;
+    }
+
+    // Hard stop pair at `zeroRatio` creates an instantaneous green/red split at $0.00.
+    const gradient = ctx.createLinearGradient(0, chartArea.top, 0, chartArea.bottom);
+    gradient.addColorStop(0, GRAPH_COLORS.positiveLine);
+    gradient.addColorStop(zeroRatio, GRAPH_COLORS.positiveLine);
+    gradient.addColorStop(zeroRatio, GRAPH_COLORS.negativeLine);
+    gradient.addColorStop(1, GRAPH_COLORS.negativeLine);
+    return gradient;
+  }
+
+  /**
+   * Color individual session dots strictly relative to $0.00 (red below 0, green at/above 0).
+   */
+  function getZeroSplitPointColor(context) {
+    const raw = context.raw;
+    if (raw && Number(raw.y) < 0) {
+      return GRAPH_COLORS.negativeLine;
+    }
+    return GRAPH_COLORS.positiveLine;
+  }
+
   /**
    * Render the Chart.js cumulative profit graph on a true proportional time X-axis.
    */
@@ -473,14 +534,6 @@
       emptyState.classList.add('d-none');
     }
 
-    const startingValue = Number(graphData.starting_value) || 0;
-    const finalTotal = Number(points[points.length - 1].y) || 0;
-    const netDelta = finalTotal - startingValue;
-
-    // Color curve emerald green when ending at or above Starting Value, crimson red when below.
-    const lineColor = netDelta >= 0 ? '#198754' : '#dc3545';
-    const fillColor = netDelta >= 0 ? 'rgba(25, 135, 84, 0.12)' : 'rgba(220, 53, 69, 0.12)';
-
     const realSessionCount = points.filter((pt) => !pt.is_anchor).length;
 
     // Preserve each point's { x: 'YYYY-MM-DD', y: number } plus metadata for tooltips.
@@ -501,10 +554,15 @@
           {
             label: 'Cumulative Net ($)',
             data: chartPoints,
-            borderColor: lineColor,
-            backgroundColor: fillColor,
+            // Split line stroke and origin-targeted area fill cleanly at y = 0 ($0.00)
+            // without injecting extra data points into the dataset.
+            borderColor: buildZeroSplitLineStroke,
             borderWidth: 2.5,
-            fill: true,
+            fill: {
+              target: 'origin',
+              above: GRAPH_COLORS.positiveFill,
+              below: GRAPH_COLORS.negativeFill,
+            },
             tension: 0,
             // Hide dot markers on synthetic boundary anchors so only real sessions show dots.
             pointRadius: (context) => {
@@ -516,7 +574,10 @@
             },
             pointHoverRadius: (context) => (context.raw?.is_anchor ? 5 : 6),
             pointHitRadius: 10,
-            pointBackgroundColor: lineColor,
+            pointBackgroundColor: getZeroSplitPointColor,
+            pointBorderColor: getZeroSplitPointColor,
+            pointHoverBackgroundColor: getZeroSplitPointColor,
+            pointHoverBorderColor: getZeroSplitPointColor,
           },
         ],
       },
@@ -582,8 +643,10 @@
             grid: {
               color: (context) =>
                 context.tick && context.tick.value === 0
-                  ? 'rgba(15, 23, 42, 0.35)'
+                  ? 'rgba(15, 23, 42, 0.4)'
                   : 'rgba(148, 163, 184, 0.2)',
+              lineWidth: (context) =>
+                context.tick && context.tick.value === 0 ? 1.5 : 1,
             },
             ticks: {
               callback: (value) => formatCurrency(value),
