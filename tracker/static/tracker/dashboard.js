@@ -1,9 +1,11 @@
 /**
  * Gambling Finance Tracker — Dashboard Frontend Controller
  *
- * Fetches financial stats, cumulative profit graph points, and session history
- * from the Django REST Framework API, renders all UI widgets, and handles
- * manual session entry, CSV bulk upload, session deletion, and date filtering.
+ * Supports both:
+ *   1. Public read-only mode (renders stats, proportional time-scale graph,
+ *      location stats, and expandable recent sessions).
+ *   2. Authenticated owner mode (additionally loads Data Change History and
+ *      enables manual entry, CSV bulk import, and atomic batch Undo).
  */
 
 (function () {
@@ -14,13 +16,28 @@
     graph: '/api/graph/',
     sessions: '/api/sessions/',
     importCsv: '/api/import-csv/',
+    changes: '/api/changes/',
   };
 
+  const RECENT_SESSIONS_LIMIT = 10;
+
   let profitChart = null;
+  let allSessions = [];
+  let showAllSessions = false;
+  let isAuthenticated = false;
+  let activeQuickFilter = 'all';
+  let startingValueDebounceTimer = null;
+
+  // Server-provided date metadata used by quick-filter buttons.
+  const dateMeta = {
+    firstSessionDate: null,
+    todayDate: '',
+    yearStartDate: '',
+    semesterStartDate: '',
+  };
 
   /**
-   * Read a cookie value by name (used to retrieve Django's `csrftoken` cookie).
-   * Falls back to a hidden `csrfmiddlewaretoken` input if the cookie is absent.
+   * Read Django's `csrftoken` cookie (falling back to any hidden CSRF input).
    */
   function getCsrfToken() {
     const cookieName = 'csrftoken=';
@@ -33,6 +50,50 @@
     }
     const hiddenInput = document.querySelector('input[name="csrfmiddlewaretoken"]');
     return hiddenInput ? hiddenInput.value : '';
+  }
+
+  /**
+   * Subtract N days from a YYYY-MM-DD calendar date string without UTC drift.
+   */
+  function subtractDaysFromIso(isoDate, days) {
+    const [year, month, day] = isoDate.split('-').map(Number);
+    const localDate = new Date(year, month - 1, day);
+    localDate.setDate(localDate.getDate() - days);
+    const y = localDate.getFullYear();
+    const m = String(localDate.getMonth() + 1).padStart(2, '0');
+    const d = String(localDate.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  }
+
+  /**
+   * Format a YYYY-MM-DD ISO date string as MM/DD/YYYY for tooltips.
+   */
+  function formatIsoToUsDate(isoDate) {
+    if (!isoDate || typeof isoDate !== 'string') {
+      return '';
+    }
+    const parts = isoDate.split('-');
+    if (parts.length !== 3) {
+      return isoDate;
+    }
+    return `${parts[1]}/${parts[2]}/${parts[0]}`;
+  }
+
+  /**
+   * Format an ISO-8601 timestamp string into a readable local date/time.
+   */
+  function formatChangeTimestamp(isoTimestamp) {
+    const parsed = new Date(isoTimestamp);
+    if (Number.isNaN(parsed.getTime())) {
+      return isoTimestamp || '';
+    }
+    return parsed.toLocaleString('en-US', {
+      month: '2-digit',
+      day: '2-digit',
+      year: 'numeric',
+      hour: 'numeric',
+      minute: '2-digit',
+    });
   }
 
   /**
@@ -77,7 +138,7 @@
   }
 
   /**
-   * Display or hide an inline Bootstrap alert box safely using textContent.
+   * Display or hide an inline Bootstrap alert safely using textContent.
    */
   function showAlert(element, message, variant = 'success', detailItems = []) {
     if (!element) {
@@ -111,7 +172,7 @@
   }
 
   /**
-   * Extract a human-readable error message from a DRF JSON error payload.
+   * Extract a readable error message from a DRF JSON error payload.
    */
   function extractApiError(payload, fallbackMessage) {
     if (!payload || typeof payload !== 'object') {
@@ -128,7 +189,7 @@
   }
 
   /**
-   * Apply text and profit/loss color coding to a summary metric card element.
+   * Apply formatted dollar text and green/red styling to a summary card.
    */
   function updateCurrencyCard(elementId, amount) {
     const el = document.getElementById(elementId);
@@ -141,20 +202,31 @@
   }
 
   /**
-   * Render the 4 summary cards and the Stats by Location table.
+   * Render the 4 summary cards, update date metadata, and render Location Stats.
    */
   function renderDashboardStats(data) {
     const totals = data.totals || {};
     const locationStats = Array.isArray(data.location_stats) ? data.location_stats : [];
 
+    // Store earliest session date & server today date for quick-filter calculations.
+    dateMeta.firstSessionDate = data.first_session_date || null;
+    if (data.today_date) {
+      dateMeta.todayDate = data.today_date;
+      const year = Number(data.today_date.slice(0, 4));
+      dateMeta.yearStartDate = `${year}-01-01`;
+      dateMeta.semesterStartDate = computeSemesterStartIso(data.today_date);
+    }
+
     updateCurrencyCard('stat-all-time-net', totals.all_time_net);
     updateCurrencyCard('stat-ytd-net', totals.ytd_net);
     updateCurrencyCard('stat-semester-net', totals.semester_net);
 
-    const sessionCount = Number(totals.session_count) || 0;
+    const gamblingCount = Number(
+      totals.total_gambling_sessions ?? totals.session_count ?? 0
+    );
     const sessionCountEl = document.getElementById('stat-session-count');
     if (sessionCountEl) {
-      sessionCountEl.textContent = `${sessionCount} ${sessionCount === 1 ? 'session' : 'sessions'} logged`;
+      sessionCountEl.textContent = `${gamblingCount} gambling ${gamblingCount === 1 ? 'session' : 'sessions'}`;
     }
 
     const winPct = Number(totals.win_percentage) || 0;
@@ -162,7 +234,7 @@
     if (winPctEl) {
       winPctEl.textContent = formatPercentage(winPct);
       winPctEl.classList.remove('text-success', 'text-danger', 'text-secondary');
-      if (sessionCount === 0) {
+      if (gamblingCount === 0) {
         winPctEl.classList.add('text-secondary');
       } else if (winPct >= 50) {
         winPctEl.classList.add('text-success');
@@ -175,7 +247,21 @@
   }
 
   /**
-   * Populate the Stats by Location table using safe DOM node creation.
+   * Compute the current semester start date (Jan 1, May 16, or Aug 16) matching backend rules.
+   */
+  function computeSemesterStartIso(isoDate) {
+    const [year, month, day] = isoDate.split('-').map(Number);
+    if (month < 5 || (month === 5 && day <= 15)) {
+      return `${year}-01-01`;
+    }
+    if (month < 8 || (month === 8 && day <= 15)) {
+      return `${year}-05-16`;
+    }
+    return `${year}-08-16`;
+  }
+
+  /**
+   * Render the Stats by Location table using safe DOM node construction.
    */
   function renderLocationTable(locationStats) {
     const tbody = document.getElementById('location-stats-tbody');
@@ -189,7 +275,7 @@
       const emptyCell = document.createElement('td');
       emptyCell.colSpan = 6;
       emptyCell.className = 'text-center text-muted py-4';
-      emptyCell.textContent = 'No location data yet. Log a session or import a CSV to get started.';
+      emptyCell.textContent = 'No gambling location data recorded yet.';
       emptyRow.appendChild(emptyCell);
       tbody.appendChild(emptyRow);
       return;
@@ -228,85 +314,155 @@
   }
 
   /**
-   * Populate the Recent Sessions table with a Delete button on each row.
+   * Render the expandable Recent Sessions table (10 by default, or all when expanded).
    */
-  function renderSessionsTable(sessions) {
+  function renderSessionsTable() {
     const tbody = document.getElementById('sessions-tbody');
     const badge = document.getElementById('sessions-table-badge');
+    const toggleWrapper = document.getElementById('sessions-toggle-wrapper');
+    const toggleBtn = document.getElementById('toggle-sessions-btn');
     if (!tbody) {
       return;
     }
 
-    const list = Array.isArray(sessions) ? sessions : [];
+    const totalCount = allSessions.length;
     if (badge) {
-      badge.textContent = `${list.length} total`;
+      badge.textContent = `${totalCount} total`;
     }
 
+    const visibleSessions = showAllSessions
+      ? allSessions
+      : allSessions.slice(0, RECENT_SESSIONS_LIMIT);
+
+    tbody.replaceChildren();
+
+    if (visibleSessions.length === 0) {
+      const emptyRow = document.createElement('tr');
+      const emptyCell = document.createElement('td');
+      emptyCell.colSpan = 4;
+      emptyCell.className = 'text-center text-muted py-4';
+      emptyCell.textContent = 'No gambling sessions recorded yet.';
+      emptyRow.appendChild(emptyCell);
+      tbody.appendChild(emptyRow);
+    } else {
+      visibleSessions.forEach((session) => {
+        const tr = document.createElement('tr');
+
+        const dateTd = document.createElement('td');
+        dateTd.className = 'numeric-cell text-muted';
+        dateTd.textContent = session.date;
+
+        const gameTd = document.createElement('td');
+        gameTd.className = 'fw-medium';
+        gameTd.textContent = session.game;
+
+        const locationTd = document.createElement('td');
+        locationTd.textContent = session.location;
+
+        const resultValue = Number(session.result);
+        const resultTd = document.createElement('td');
+        resultTd.className = `text-end numeric-cell fw-semibold ${getAmountColorClass(resultValue)}`;
+        resultTd.textContent = formatCurrency(resultValue);
+
+        tr.append(dateTd, gameTd, locationTd, resultTd);
+        tbody.appendChild(tr);
+      });
+    }
+
+    // Show the expand/collapse button only when there are more than 10 sessions.
+    if (toggleWrapper && toggleBtn) {
+      if (totalCount > RECENT_SESSIONS_LIMIT) {
+        toggleWrapper.classList.remove('d-none');
+        toggleBtn.textContent = showAllSessions
+          ? 'Show 10 Most Recent'
+          : `Show All Sessions (${totalCount} total)`;
+      } else {
+        toggleWrapper.classList.add('d-none');
+      }
+    }
+  }
+
+  /**
+   * Render the Data Change History table (authenticated users only).
+   */
+  function renderChangeHistoryTable(batches) {
+    const tbody = document.getElementById('change-history-tbody');
+    if (!tbody) {
+      return;
+    }
+
+    const list = Array.isArray(batches) ? batches : [];
     tbody.replaceChildren();
 
     if (list.length === 0) {
       const emptyRow = document.createElement('tr');
       const emptyCell = document.createElement('td');
-      emptyCell.colSpan = 5;
+      emptyCell.colSpan = 4;
       emptyCell.className = 'text-center text-muted py-4';
-      emptyCell.textContent = 'No sessions recorded yet.';
+      emptyCell.textContent = 'No data changes recorded yet.';
       emptyRow.appendChild(emptyCell);
       tbody.appendChild(emptyRow);
       return;
     }
 
-    list.forEach((session) => {
+    list.forEach((batch) => {
       const tr = document.createElement('tr');
 
       const dateTd = document.createElement('td');
-      dateTd.className = 'numeric-cell text-muted';
-      dateTd.textContent = session.date;
+      const timestampEl = document.createElement('div');
+      timestampEl.className = 'fw-medium numeric-cell';
+      timestampEl.textContent = formatChangeTimestamp(batch.created_at);
+      dateTd.appendChild(timestampEl);
 
-      const gameTd = document.createElement('td');
-      gameTd.className = 'fw-medium';
-      gameTd.textContent = session.game;
+      if (batch.description) {
+        const descEl = document.createElement('div');
+        descEl.className = 'small text-muted';
+        descEl.textContent = batch.description;
+        dateTd.appendChild(descEl);
+      }
 
-      const locationTd = document.createElement('td');
-      locationTd.textContent = session.location;
+      const countTd = document.createElement('td');
+      countTd.className = 'text-end numeric-cell';
+      countTd.textContent = String(batch.change_count);
 
-      const resultValue = Number(session.result);
-      const resultTd = document.createElement('td');
-      resultTd.className = `text-end numeric-cell fw-semibold ${getAmountColorClass(resultValue)}`;
-      resultTd.textContent = formatCurrency(resultValue);
+      const netValue = Number(batch.net_result) || 0;
+      const netTd = document.createElement('td');
+      netTd.className = `text-end numeric-cell fw-semibold ${getAmountColorClass(netValue)}`;
+      netTd.textContent = formatCurrency(netValue);
 
       const actionTd = document.createElement('td');
       actionTd.className = 'text-end';
 
-      const deleteBtn = document.createElement('button');
-      deleteBtn.type = 'button';
-      deleteBtn.className = 'btn btn-outline-danger btn-sm';
-      deleteBtn.textContent = 'Delete';
-      deleteBtn.addEventListener('click', () => handleDeleteSession(session, deleteBtn));
+      const undoBtn = document.createElement('button');
+      undoBtn.type = 'button';
+      undoBtn.className = 'btn btn-outline-danger btn-sm';
+      undoBtn.textContent = 'Undo';
+      undoBtn.addEventListener('click', () => handleUndoBatch(batch, undoBtn));
 
-      actionTd.appendChild(deleteBtn);
-      tr.append(dateTd, gameTd, locationTd, resultTd, actionTd);
+      actionTd.appendChild(undoBtn);
+      tr.append(dateTd, countTd, netTd, actionTd);
       tbody.appendChild(tr);
     });
   }
 
   /**
-   * Render or refresh the Chart.js cumulative profit line graph.
+   * Render the Chart.js cumulative profit graph on a true proportional time X-axis.
    */
-  function renderCumulativeGraph(points) {
+  function renderCumulativeGraph(graphData) {
     const canvas = document.getElementById('profit-chart');
     const emptyState = document.getElementById('graph-empty-state');
     if (!canvas) {
       return;
     }
 
-    const dataPoints = Array.isArray(points) ? points : [];
+    const points = Array.isArray(graphData?.points) ? graphData.points : [];
 
     if (profitChart) {
       profitChart.destroy();
       profitChart = null;
     }
 
-    if (dataPoints.length === 0) {
+    if (points.length === 0) {
       if (emptyState) {
         emptyState.classList.remove('d-none');
       }
@@ -317,30 +473,49 @@
       emptyState.classList.add('d-none');
     }
 
-    const labels = dataPoints.map((pt) => pt.date);
-    const cumulativeValues = dataPoints.map((pt) => pt.cumulative_total);
-    const finalTotal = cumulativeValues[cumulativeValues.length - 1] || 0;
+    const startingValue = Number(graphData.starting_value) || 0;
+    const finalTotal = Number(points[points.length - 1].y) || 0;
+    const netDelta = finalTotal - startingValue;
 
-    // Color the curve emerald green when net profit >= 0, crimson red when < 0.
-    const lineColor = finalTotal >= 0 ? '#198754' : '#dc3545';
-    const fillColor = finalTotal >= 0 ? 'rgba(25, 135, 84, 0.12)' : 'rgba(220, 53, 69, 0.12)';
+    // Color curve emerald green when ending at or above Starting Value, crimson red when below.
+    const lineColor = netDelta >= 0 ? '#198754' : '#dc3545';
+    const fillColor = netDelta >= 0 ? 'rgba(25, 135, 84, 0.12)' : 'rgba(220, 53, 69, 0.12)';
+
+    const realSessionCount = points.filter((pt) => !pt.is_anchor).length;
+
+    // Preserve each point's { x: 'YYYY-MM-DD', y: number } plus metadata for tooltips.
+    const chartPoints = points.map((pt) => ({
+      x: pt.x,
+      y: pt.y,
+      session_result: pt.session_result,
+      game: pt.game,
+      location: pt.location,
+      is_anchor: Boolean(pt.is_anchor),
+    }));
 
     const ctx = canvas.getContext('2d');
     profitChart = new Chart(ctx, {
       type: 'line',
       data: {
-        labels,
         datasets: [
           {
             label: 'Cumulative Net ($)',
-            data: cumulativeValues,
+            data: chartPoints,
             borderColor: lineColor,
             backgroundColor: fillColor,
             borderWidth: 2.5,
             fill: true,
-            tension: 0.2,
-            pointRadius: dataPoints.length > 60 ? 0 : 3.5,
-            pointHoverRadius: 6,
+            tension: 0,
+            // Hide dot markers on synthetic boundary anchors so only real sessions show dots.
+            pointRadius: (context) => {
+              const raw = context.raw;
+              if (!raw || raw.is_anchor) {
+                return 0;
+              }
+              return realSessionCount > 75 ? 2 : 3.5;
+            },
+            pointHoverRadius: (context) => (context.raw?.is_anchor ? 5 : 6),
+            pointHitRadius: 10,
             pointBackgroundColor: lineColor,
           },
         ],
@@ -349,7 +524,8 @@
         responsive: true,
         maintainAspectRatio: false,
         interaction: {
-          mode: 'index',
+          mode: 'nearest',
+          axis: 'xy',
           intersect: false,
         },
         plugins: {
@@ -358,12 +534,23 @@
           },
           tooltip: {
             callbacks: {
-              title: (items) => (items.length ? `Date: ${items[0].label}` : ''),
+              title: (items) => {
+                if (!items.length) {
+                  return '';
+                }
+                const raw = items[0].raw;
+                return `Date: ${formatIsoToUsDate(raw.x)}`;
+              },
               label: (context) => {
-                const point = dataPoints[context.dataIndex];
+                const raw = context.raw;
+                if (raw.is_anchor) {
+                  return [`Cumulative Total: ${formatCurrency(raw.y)}`];
+                }
                 return [
-                  `Cumulative Total: ${formatCurrency(point.cumulative_total)}`,
-                  `Session Result: ${formatCurrency(point.session_result)}`,
+                  `Game: ${raw.game}`,
+                  `Location: ${raw.location}`,
+                  `Session Result: ${formatCurrency(raw.session_result)}`,
+                  `Cumulative Total: ${formatCurrency(raw.y)}`,
                 ];
               },
             },
@@ -371,6 +558,17 @@
         },
         scales: {
           x: {
+            type: 'time',
+            min: graphData.start_date,
+            max: graphData.end_date,
+            time: {
+              unit: 'day',
+              // date-fns tokens use lowercase dd/yyyy to display MM/DD/YYYY.
+              tooltipFormat: 'MM/dd/yyyy',
+              displayFormats: {
+                day: 'MM/dd/yyyy',
+              },
+            },
             grid: {
               display: false,
             },
@@ -397,6 +595,17 @@
   }
 
   /**
+   * Read the current Starting Value ($) input, defaulting cleanly to 0.
+   */
+  function getStartingValueParam() {
+    const input = document.getElementById('graph-starting-value');
+    if (!input || input.value.trim() === '') {
+      return '0';
+    }
+    return input.value.trim();
+  }
+
+  /**
    * Fetch /api/stats/ and update summary cards + location stats table.
    */
   async function loadStats() {
@@ -406,10 +615,11 @@
     }
     const data = await response.json();
     renderDashboardStats(data);
+    return data;
   }
 
   /**
-   * Fetch /api/sessions/ and update the recent sessions table.
+   * Fetch /api/sessions/ and render the expandable Recent Sessions table.
    */
   async function loadSessions() {
     const response = await fetch(API_URLS.sessions, { credentials: 'same-origin' });
@@ -417,50 +627,113 @@
       throw new Error('Failed to load gambling sessions.');
     }
     const data = await response.json();
-    renderSessionsTable(data);
+    allSessions = Array.isArray(data) ? data : [];
+    renderSessionsTable();
   }
 
   /**
-   * Fetch /api/graph/ using the currently selected start/end date inputs.
+   * Fetch /api/changes/ and render the Data Change History table (logged-in only).
    */
-  async function loadGraph() {
+  async function loadChangeHistory() {
+    if (!isAuthenticated) {
+      return;
+    }
+    const response = await fetch(API_URLS.changes, { credentials: 'same-origin' });
+    if (!response.ok) {
+      throw new Error('Failed to load data change history.');
+    }
+    const data = await response.json();
+    renderChangeHistoryTable(data);
+  }
+
+  /**
+   * Fetch /api/graph/ with optional start_date, end_date, and starting_value.
+   * When `syncInputsFromResponse` is true (e.g. initial All Time load), populates
+   * the Start Date and End Date inputs from the API's effective bounds.
+   */
+  async function loadGraph({ syncInputsFromResponse = false } = {}) {
     const startInput = document.getElementById('graph-start-date');
     const endInput = document.getElementById('graph-end-date');
     const graphErrorEl = document.getElementById('graph-error');
     hideAlert(graphErrorEl);
 
     const params = new URLSearchParams();
-    if (startInput && startInput.value) {
-      params.set('start_date', startInput.value);
+    if (!syncInputsFromResponse) {
+      if (startInput && startInput.value) {
+        params.set('start_date', startInput.value);
+      }
+      if (endInput && endInput.value) {
+        params.set('end_date', endInput.value);
+      }
     }
-    if (endInput && endInput.value) {
-      params.set('end_date', endInput.value);
-    }
+    params.set('starting_value', getStartingValueParam());
 
-    const queryString = params.toString();
-    const url = queryString ? `${API_URLS.graph}?${queryString}` : API_URLS.graph;
-
+    const url = `${API_URLS.graph}?${params.toString()}`;
     const response = await fetch(url, { credentials: 'same-origin' });
     const payload = await response.json().catch(() => null);
 
     if (!response.ok) {
-      const errorMsg = extractApiError(payload, 'Unable to load profit graph for those dates.');
+      const errorMsg = extractApiError(payload, 'Unable to load profit graph for those settings.');
       showAlert(graphErrorEl, errorMsg, 'warning');
       return;
+    }
+
+    if (syncInputsFromResponse && startInput && endInput) {
+      startInput.value = payload.start_date || '';
+      endInput.value = payload.end_date || '';
     }
 
     renderCumulativeGraph(payload);
   }
 
   /**
-   * Refresh all dashboard widgets concurrently.
+   * Sync the Start/End date inputs for the active quick filter (if one is selected).
    */
-  async function refreshAllDashboardData() {
+  function applyQuickFilterDates(filterName) {
+    const startInput = document.getElementById('graph-start-date');
+    const endInput = document.getElementById('graph-end-date');
+    if (!startInput || !endInput) {
+      return;
+    }
+
+    const today = dateMeta.todayDate;
+    if (filterName === 'all') {
+      startInput.value = dateMeta.firstSessionDate
+        ? subtractDaysFromIso(dateMeta.firstSessionDate, 1)
+        : today;
+      endInput.value = today;
+    } else if (filterName === 'year') {
+      startInput.value = dateMeta.yearStartDate;
+      endInput.value = today;
+    } else if (filterName === 'semester') {
+      startInput.value = dateMeta.semesterStartDate;
+      endInput.value = today;
+    }
+  }
+
+  /**
+   * Refresh all visible dashboard widgets.
+   */
+  async function refreshAllDashboardData({ initialLoad = false } = {}) {
     const globalAlert = document.getElementById('global-alert');
     hideAlert(globalAlert);
 
     try {
-      await Promise.all([loadStats(), loadGraph(), loadSessions()]);
+      // Load stats first (or concurrently with sessions/history) so All Time dates stay accurate.
+      const tasks = [loadStats(), loadSessions()];
+      if (isAuthenticated) {
+        tasks.push(loadChangeHistory());
+      }
+      await Promise.all(tasks);
+
+      if (initialLoad) {
+        await loadGraph({ syncInputsFromResponse: true });
+      } else {
+        if (activeQuickFilter === 'all') {
+          applyQuickFilterDates('all');
+        }
+        await loadGraph();
+      }
     } catch (error) {
       showAlert(
         globalAlert,
@@ -476,7 +749,6 @@
   async function handleManualSessionSubmit(event) {
     event.preventDefault();
 
-    const form = event.currentTarget;
     const alertEl = document.getElementById('manual-entry-alert');
     const submitBtn = document.getElementById('manual-submit-btn');
     hideAlert(alertEl);
@@ -517,14 +789,14 @@
         return;
       }
 
-      // Preserve the date input for convenient back-to-back logging, clear other fields.
+      // Preserve Date for fast sequential entries; clear the remaining fields.
       document.getElementById('session-game').value = '';
       document.getElementById('session-location').value = '';
       document.getElementById('session-result').value = '';
 
       showAlert(
         alertEl,
-        `Saved ${payload.game} session (${formatCurrency(payload.result)}).`,
+        `Saved ${payload.game} entry (${formatCurrency(payload.result)}).`,
         'success'
       );
       await refreshAllDashboardData();
@@ -619,21 +891,26 @@
   }
 
   /**
-   * Handle session deletion (DELETE /api/sessions/<id>/).
+   * Handle Undo button click on a Data Change History row (DELETE /api/changes/<id>/).
    */
-  async function handleDeleteSession(session, buttonEl) {
+  async function handleUndoBatch(batch, buttonEl) {
+    const label = batch.description || 'this change';
+    const sessionWord = batch.change_count === 1 ? 'session' : 'sessions';
     const confirmed = window.confirm(
-      `Delete ${session.game} at ${session.location} on ${session.date} (${formatCurrency(session.result)})?`
+      `Undo "${label}"? This will permanently delete ${batch.change_count} ${sessionWord} (${formatCurrency(batch.net_result)}).`
     );
     if (!confirmed) {
       return;
     }
 
+    const changesAlert = document.getElementById('changes-alert');
+    hideAlert(changesAlert);
+
     buttonEl.disabled = true;
-    buttonEl.textContent = 'Deleting...';
+    buttonEl.textContent = 'Undoing...';
 
     try {
-      const response = await fetch(`${API_URLS.sessions}${session.id}/`, {
+      const response = await fetch(`${API_URLS.changes}${batch.id}/`, {
         method: 'DELETE',
         credentials: 'same-origin',
         headers: {
@@ -643,83 +920,124 @@
 
       if (!response.ok) {
         const payload = await response.json().catch(() => null);
-        throw new Error(extractApiError(payload, 'Unable to delete session.'));
+        throw new Error(extractApiError(payload, 'Unable to undo this data change.'));
       }
 
+      showAlert(
+        changesAlert,
+        `Undid "${label}" (${batch.change_count} ${sessionWord} removed).`,
+        'success'
+      );
       await refreshAllDashboardData();
     } catch (error) {
-      const globalAlert = document.getElementById('global-alert');
-      showAlert(globalAlert, error.message || 'Failed to delete session.', 'danger');
+      showAlert(changesAlert, error.message || 'Failed to undo data change.', 'danger');
       buttonEl.disabled = false;
-      buttonEl.textContent = 'Delete';
+      buttonEl.textContent = 'Undo';
     }
   }
 
   /**
-   * Wire up the graph quick-filter buttons (All Time, This Year, This Semester)
-   * and the custom Start/End date inputs.
+   * Wire up graph controls: quick-filter buttons, Start/End dates, and Starting Value.
    */
-  function initGraphFilters() {
+  function initGraphControls() {
     const controls = document.getElementById('graph-filter-controls');
     const startInput = document.getElementById('graph-start-date');
     const endInput = document.getElementById('graph-end-date');
-    if (!controls || !startInput || !endInput) {
+    const startingValueInput = document.getElementById('graph-starting-value');
+    if (!controls || !startInput || !endInput || !startingValueInput) {
       return;
     }
 
     const filterButtons = Array.from(controls.querySelectorAll('.quick-filter-btn'));
 
-    function setActiveButton(activeFilterName) {
+    function setActiveFilterButton(filterName) {
+      activeQuickFilter = filterName;
       filterButtons.forEach((btn) => {
-        btn.classList.toggle('active', btn.dataset.filter === activeFilterName);
+        btn.classList.toggle('active', btn.dataset.filter === filterName);
       });
     }
 
     filterButtons.forEach((btn) => {
       btn.addEventListener('click', () => {
         const filterType = btn.dataset.filter;
-        setActiveButton(filterType);
-
-        if (filterType === 'all') {
-          startInput.value = '';
-          endInput.value = '';
-        } else if (filterType === 'year') {
-          startInput.value = controls.dataset.yearStart || '';
-          endInput.value = controls.dataset.yearEnd || '';
-        } else if (filterType === 'semester') {
-          startInput.value = controls.dataset.semesterStart || '';
-          endInput.value = controls.dataset.semesterEnd || '';
-        }
-
+        setActiveFilterButton(filterType);
+        applyQuickFilterDates(filterType);
+        // Preserves current Starting Value ($) while updating the date range.
         loadGraph();
       });
     });
 
     const handleCustomDateChange = () => {
-      // Clear quick-filter active highlight when user selects custom dates.
-      setActiveButton('');
+      setActiveFilterButton('');
       loadGraph();
     };
 
     startInput.addEventListener('change', handleCustomDateChange);
     endInput.addEventListener('change', handleCustomDateChange);
+
+    // Re-fetch graph when Starting Value changes (debounced for smooth typing).
+    startingValueInput.addEventListener('input', () => {
+      window.clearTimeout(startingValueDebounceTimer);
+      startingValueDebounceTimer = window.setTimeout(() => {
+        const raw = startingValueInput.value.trim();
+        if (raw === '' || raw === '-' || raw === '.' || raw === '-.') {
+          return;
+        }
+        loadGraph();
+      }, 250);
+    });
+
+    startingValueInput.addEventListener('change', () => {
+      window.clearTimeout(startingValueDebounceTimer);
+      loadGraph();
+    });
   }
 
   /**
-   * Initialize event listeners and trigger initial data fetch on DOM ready.
+   * Wire up the Recent Sessions "Show All" / "Show 10 Most Recent" toggle button.
+   */
+  function initSessionsToggle() {
+    const toggleBtn = document.getElementById('toggle-sessions-btn');
+    if (!toggleBtn) {
+      return;
+    }
+    toggleBtn.addEventListener('click', () => {
+      showAllSessions = !showAllSessions;
+      renderSessionsTable();
+    });
+  }
+
+  /**
+   * Bootstrap event listeners and initial data loading once the DOM is ready.
    */
   document.addEventListener('DOMContentLoaded', () => {
-    const manualForm = document.getElementById('manual-session-form');
-    if (manualForm) {
-      manualForm.addEventListener('submit', handleManualSessionSubmit);
+    const rootEl = document.getElementById('dashboard-root');
+    isAuthenticated =
+      (rootEl && rootEl.dataset.authenticated === 'true') ||
+      document.body.dataset.authenticated === 'true';
+
+    if (rootEl) {
+      dateMeta.todayDate = rootEl.dataset.today || '';
+      dateMeta.yearStartDate = rootEl.dataset.yearStart || '';
+      dateMeta.semesterStartDate = rootEl.dataset.semesterStart || '';
     }
 
-    const csvForm = document.getElementById('csv-upload-form');
-    if (csvForm) {
-      csvForm.addEventListener('submit', handleCsvUploadSubmit);
+    initGraphControls();
+    initSessionsToggle();
+
+    // Only attach write/undo listeners when authenticated.
+    if (isAuthenticated) {
+      const manualForm = document.getElementById('manual-session-form');
+      if (manualForm) {
+        manualForm.addEventListener('submit', handleManualSessionSubmit);
+      }
+
+      const csvForm = document.getElementById('csv-upload-form');
+      if (csvForm) {
+        csvForm.addEventListener('submit', handleCsvUploadSubmit);
+      }
     }
 
-    initGraphFilters();
-    refreshAllDashboardData();
+    refreshAllDashboardData({ initialLoad: true });
   });
 })();

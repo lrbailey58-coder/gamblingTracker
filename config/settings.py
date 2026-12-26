@@ -124,9 +124,14 @@ LOGIN_URL = 'login'
 LOGIN_REDIRECT_URL = 'dashboard'
 LOGOUT_REDIRECT_URL = 'login'
 
+# Public read-only dashboard owner
+# Unauthenticated visitors see this user's read-only stats, graph, and sessions.
+PUBLIC_DASHBOARD_USERNAME = 'lrbailey58'
+
 
 # Django REST Framework
-# Require an authenticated Django session cookie for all API endpoints by default.
+# Require an authenticated Django session cookie by default; individual
+# public read-only API views explicitly override permissions with AllowAny.
 REST_FRAMEWORK = {
     'DEFAULT_AUTHENTICATION_CLASSES': [
         'rest_framework.authentication.SessionAuthentication',

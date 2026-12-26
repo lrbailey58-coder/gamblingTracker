@@ -1,32 +1,45 @@
-"""DRF API views for managing gambling sessions, analytics, and CSV imports.
+"""DRF API views and web dashboard view for the Gambling Finance Tracker.
 
-Views are kept thin by delegating financial analytics to `tracker.services`
-and validation/serialization to `tracker.serializers`. All endpoints inherit
-SessionAuthentication and IsAuthenticated from `config.settings.REST_FRAMEWORK`.
+Permissions model:
+  - Public read-only endpoints (`GET /`, `GET /api/stats/`, `GET /api/graph/`,
+    `GET /api/sessions/`) allow unauthenticated access via `AllowAny` and
+    resolve the displayed account through `get_target_user(request)` (logged-in
+    user or `settings.PUBLIC_DASHBOARD_USERNAME`).
+  - All write endpoints (`POST /api/sessions/`, `PUT/PATCH/DELETE /api/sessions/<pk>/`,
+    `POST /api/import-csv/`) and undoable change-history endpoints
+    (`GET /api/changes/`, `DELETE /api/changes/<pk>/`) strictly require
+    `IsAuthenticated`.
 """
 
 import csv
 import io
+import math
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-from django.contrib.auth.decorators import login_required
+from django.db import transaction
+from django.db.models import Count, Sum
+from django.db.models.functions import Coalesce
 from django.http import HttpRequest, HttpResponse
 from django.shortcuts import render
 from django.utils import timezone
 from rest_framework import generics, status
 from rest_framework.parsers import FormParser, MultiPartParser
+from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.request import Request
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from tracker.models import GamblingSession
-from tracker.serializers import GamblingSessionSerializer
+from tracker.models import DataChangeBatch, GamblingSession
+from tracker.serializers import DataChangeBatchSerializer, GamblingSessionSerializer
 from tracker.services import (
+    ZERO_AMOUNT,
     calculate_cumulative_graph,
     calculate_dashboard_stats,
+    exclude_spending_sessions,
     get_semester_bounds,
+    get_target_user,
 )
 
 REQUIRED_CSV_HEADERS = ('Date', 'Game', 'Where', 'Result')
@@ -45,17 +58,19 @@ def _get_semester_label(reference_date: date) -> str:
     return f'{term} {reference_date.year}'
 
 
-@login_required
 def dashboard_view(request: HttpRequest) -> HttpResponse:
-    """Render the main Gambling Finance Tracker dashboard for authenticated users.
+    """Render the Gambling Finance Tracker dashboard for both public and logged-in viewers.
 
-    Supplies current calendar-year and semester date bounds so quick-filter
-    buttons on the frontend align exactly with `tracker.services` analytics.
+    Unauthenticated visitors see the public read-only dashboard; authenticated
+    users additionally gain access to data-entry forms and change-history undo
+    controls.
     """
     today = timezone.localdate()
     semester_start, semester_end = get_semester_bounds(today)
 
     context = {
+        'is_authenticated': request.user.is_authenticated,
+        'username': request.user.username if request.user.is_authenticated else '',
         'today_iso': today.isoformat(),
         'year_start_iso': date(today.year, 1, 1).isoformat(),
         'year_end_iso': date(today.year, 12, 31).isoformat(),
@@ -77,6 +92,25 @@ def _parse_iso_date_param(raw_value: str | None, param_name: str) -> date | None
         raise ValueError(
             f"Invalid '{param_name}' value '{raw_value}'. Expected YYYY-MM-DD format."
         ) from exc
+
+
+def _parse_float_param(
+    raw_value: str | None,
+    param_name: str,
+    default: float = 0.0,
+) -> float:
+    """Parse an optional finite float query parameter with validation."""
+    if raw_value is None or raw_value.strip() == '':
+        return default
+    try:
+        parsed = float(raw_value.strip())
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid '{param_name}' value '{raw_value}'. Expected a numeric value."
+        ) from exc
+    if not math.isfinite(parsed):
+        raise ValueError(f"'{param_name}' must be a finite number.")
+    return parsed
 
 
 def _parse_csv_currency(raw_amount: str) -> Decimal:
@@ -123,21 +157,43 @@ def _parse_csv_currency(raw_amount: str) -> Decimal:
 
 
 class SessionListCreateAPIView(generics.ListCreateAPIView):
-    """List the logged-in user's gambling sessions or create a new session."""
+    """List gambling sessions (public read-only) or create a new session (authenticated).
+
+    - `GET`: Uses `AllowAny` and `get_target_user(request)`. Excludes Spending
+      transfers so the Recent Sessions list only displays actual gambling sessions.
+    - `POST`: Requires `IsAuthenticated`. Wraps the created session in a
+      `DataChangeBatch` (`description="Manual entry"`) so it can be undone cleanly.
+    """
 
     serializer_class = GamblingSessionSerializer
 
+    def get_permissions(self):
+        if self.request.method in ('GET', 'HEAD', 'OPTIONS'):
+            return [AllowAny()]
+        return [IsAuthenticated()]
+
     def get_queryset(self):
-        return GamblingSession.objects.filter(user=self.request.user)
+        target_user = get_target_user(self.request)
+        if target_user is None:
+            return GamblingSession.objects.none()
+        return exclude_spending_sessions(
+            GamblingSession.objects.filter(user=target_user)
+        )
 
     def perform_create(self, serializer: GamblingSessionSerializer) -> None:
-        serializer.save(user=self.request.user)
+        with transaction.atomic():
+            batch = DataChangeBatch.objects.create(
+                user=self.request.user,
+                description='Manual entry',
+            )
+            serializer.save(user=self.request.user, change_batch=batch)
 
 
 class SessionDetailAPIView(generics.RetrieveUpdateDestroyAPIView):
     """Retrieve, edit (PUT/PATCH), or delete a session owned by the logged-in user."""
 
     serializer_class = GamblingSessionSerializer
+    permission_classes = [IsAuthenticated]
 
     def get_queryset(self):
         # Restricting the queryset to the requesting user ensures a 404 is
@@ -146,19 +202,29 @@ class SessionDetailAPIView(generics.RetrieveUpdateDestroyAPIView):
 
 
 class DashboardStatsAPIView(APIView):
-    """Return All-Time, YTD, Semester-to-Date, and per-location dashboard stats."""
+    """Return All-Time, YTD, Semester-to-Date, and per-location dashboard stats.
+
+    Publicly readable via `AllowAny`; resolves the target account via
+    `get_target_user(request)`.
+    """
+
+    permission_classes = [AllowAny]
 
     def get(self, request: Request) -> Response:
-        stats = calculate_dashboard_stats(request.user)
+        target_user = get_target_user(request)
+        stats = calculate_dashboard_stats(target_user)
         return Response(stats, status=status.HTTP_200_OK)
 
 
 class CumulativeGraphAPIView(APIView):
-    """Return chronological running-total profit data points for graphing.
+    """Return chronological running-total profit data points with boundary anchors.
 
-    Accepts optional `start_date` and `end_date` query parameters in
-    `YYYY-MM-DD` format.
+    Publicly readable via `AllowAny`; resolves the target account via
+    `get_target_user(request)`. Accepts optional `start_date` (`YYYY-MM-DD`),
+    `end_date` (`YYYY-MM-DD`), and `starting_value` (`float`, defaults to `0.0`).
     """
+
+    permission_classes = [AllowAny]
 
     def get(self, request: Request) -> Response:
         try:
@@ -169,6 +235,11 @@ class CumulativeGraphAPIView(APIView):
             end_date = _parse_iso_date_param(
                 request.query_params.get('end_date'),
                 'end_date',
+            )
+            starting_value = _parse_float_param(
+                request.query_params.get('starting_value'),
+                'starting_value',
+                default=0.0,
             )
         except ValueError as exc:
             return Response(
@@ -182,16 +253,18 @@ class CumulativeGraphAPIView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        graph_points = calculate_cumulative_graph(
-            request.user,
+        target_user = get_target_user(request)
+        graph_payload = calculate_cumulative_graph(
+            target_user,
             start_date=start_date,
             end_date=end_date,
+            starting_value=starting_value,
         )
-        return Response(graph_points, status=status.HTTP_200_OK)
+        return Response(graph_payload, status=status.HTTP_200_OK)
 
 
 class CSVImportAPIView(APIView):
-    """Bulk-import gambling sessions from an uploaded CSV file.
+    """Bulk-import gambling sessions from an uploaded CSV file inside one undoable batch.
 
     Expected CSV headers: `Date,Game,Where,Result`
       - `Date`: `MM/DD/YYYY`
@@ -199,12 +272,14 @@ class CSVImportAPIView(APIView):
       - `Where`: Non-empty string mapped to `location` (max 100 chars)
       - `Result`: Numeric currency amount; `$` and `,` are stripped automatically
 
-    Valid rows are inserted in bulk for `request.user` via `bulk_create`, while
-    invalid rows are collected and returned in the JSON summary with their
-    1-based CSV row numbers.
+    Valid rows are inserted atomically under a single `DataChangeBatch`
+    (`description="CSV import: <filename>"`) so the entire import can be undone
+    in one click. Invalid rows are collected and returned with their 1-based
+    CSV row numbers.
     """
 
     parser_classes = [MultiPartParser, FormParser]
+    permission_classes = [IsAuthenticated]
 
     def post(self, request: Request) -> Response:
         uploaded_file = request.FILES.get('file')
@@ -316,11 +391,23 @@ class CSVImportAPIView(APIView):
                 )
             )
 
+        created_batch_id: int | None = None
         if sessions_to_create:
-            GamblingSession.objects.bulk_create(sessions_to_create)
+            filename = getattr(uploaded_file, 'name', '') or 'upload.csv'
+            batch_description = f'CSV import: {filename}'[:255]
+            with transaction.atomic():
+                batch = DataChangeBatch.objects.create(
+                    user=request.user,
+                    description=batch_description,
+                )
+                for session in sessions_to_create:
+                    session.change_batch = batch
+                GamblingSession.objects.bulk_create(sessions_to_create)
+                created_batch_id = batch.id
 
         imported_count = len(sessions_to_create)
         response_payload = {
+            'batch_id': created_batch_id,
             'imported_count': imported_count,
             'error_count': len(row_errors),
             'errors': row_errors,
@@ -334,3 +421,39 @@ class CSVImportAPIView(APIView):
             response_status = status.HTTP_200_OK
 
         return Response(response_payload, status=response_status)
+
+
+class ChangeHistoryListAPIView(generics.ListAPIView):
+    """List all undoable `DataChangeBatch` records owned by the logged-in user.
+
+    Includes batches containing Spending entries as well as gambling sessions,
+    ordered newest first (`-created_at`). Annotates `change_count` and
+    `net_result` in SQL for efficient rendering.
+    """
+
+    serializer_class = DataChangeBatchSerializer
+    permission_classes = [IsAuthenticated]
+
+    def get_queryset(self):
+        return (
+            DataChangeBatch.objects.filter(user=self.request.user)
+            .annotate(
+                change_count=Count('sessions'),
+                net_result=Coalesce(Sum('sessions__result'), ZERO_AMOUNT),
+            )
+            .order_by('-created_at')
+        )
+
+
+class ChangeHistoryUndoAPIView(generics.DestroyAPIView):
+    """Undo a `DataChangeBatch` owned by the logged-in user by deleting it.
+
+    Because `GamblingSession.change_batch` uses `on_delete=models.CASCADE`,
+    deleting the batch atomically removes all sessions created in that batch
+    along with the batch history entry itself.
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    def get_queryset(self):
+        return DataChangeBatch.objects.filter(user=self.request.user)
