@@ -3,12 +3,16 @@
 from datetime import date
 from decimal import Decimal
 import importlib
+import io
+import os
+from unittest import mock
 
 from django.apps import apps
 from django.conf import settings
 from django.contrib.auth.models import User
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.test import TestCase
+from django.core.management import call_command
+from django.test import TestCase, override_settings
 from django.urls import reverse
 from rest_framework import status
 from rest_framework.test import APITestCase
@@ -661,6 +665,16 @@ class TrackerAPITests(APITestCase):
         self.assertIn('Where', response.data['detail'])
 
 
+@override_settings(
+    STORAGES={
+        'default': {
+            'BACKEND': 'django.core.files.storage.FileSystemStorage',
+        },
+        'staticfiles': {
+            'BACKEND': 'django.contrib.staticfiles.storage.StaticFilesStorage',
+        },
+    }
+)
 class FrontendViewsTests(TestCase):
     """Verify public dashboard rendering, login page rendering, and authenticated context."""
 
@@ -726,3 +740,47 @@ class FrontendViewsTests(TestCase):
         ]
         positions = [html.index(marker) for marker in section_order]
         self.assertEqual(positions, sorted(positions))
+
+
+class DeploymentReadinessTests(TestCase):
+    """Verify production health check and idempotent superuser bootstrap command."""
+
+    def test_health_check_returns_ok_without_database_queries(self):
+        self.assertEqual(reverse('health-check'), '/health/')
+        with self.assertNumQueries(0):
+            response = self.client.get(reverse('health-check'))
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.json(), {'status': 'ok'})
+
+    def test_create_initial_superuser_skips_when_env_vars_unset(self):
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {}, clear=True):
+            call_command('create_initial_superuser', stdout=out)
+        self.assertIn('Skipping', out.getvalue())
+        self.assertEqual(User.objects.count(), 0)
+
+    def test_create_initial_superuser_creates_once_and_is_idempotent(self):
+        env_vars = {
+            'DJANGO_SUPERUSER_USERNAME': 'renderadmin',
+            'DJANGO_SUPERUSER_EMAIL': 'admin@example.com',
+            'DJANGO_SUPERUSER_PASSWORD': 'strong-test-password-123!',
+        }
+
+        first_out = io.StringIO()
+        with mock.patch.dict(os.environ, env_vars, clear=False):
+            call_command('create_initial_superuser', stdout=first_out)
+
+        self.assertIn('Successfully created superuser', first_out.getvalue())
+        created_user = User.objects.get(username='renderadmin')
+        self.assertTrue(created_user.is_superuser)
+        self.assertTrue(created_user.is_staff)
+        self.assertEqual(created_user.email, 'admin@example.com')
+        self.assertTrue(created_user.check_password('strong-test-password-123!'))
+
+        # Running a second time must exit cleanly without error or duplicate creation.
+        second_out = io.StringIO()
+        with mock.patch.dict(os.environ, env_vars, clear=False):
+            call_command('create_initial_superuser', stdout=second_out)
+
+        self.assertIn('already exists', second_out.getvalue())
+        self.assertEqual(User.objects.filter(username='renderadmin').count(), 1)

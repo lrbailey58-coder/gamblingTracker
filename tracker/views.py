@@ -21,7 +21,7 @@ from typing import Any
 from django.db import transaction
 from django.db.models import Count, Sum
 from django.db.models.functions import Coalesce
-from django.http import HttpRequest, HttpResponse
+from django.http import HttpRequest, HttpResponse, JsonResponse
 from django.shortcuts import render
 from django.utils import timezone
 from rest_framework import generics, status
@@ -56,6 +56,16 @@ def _get_semester_label(reference_date: date) -> str:
     else:
         term = 'Fall'
     return f'{term} {reference_date.year}'
+
+
+def health_check(request: HttpRequest) -> JsonResponse:
+    """Return a lightweight HTTP 200 JSON response without querying the database.
+
+    External uptime monitors (e.g., UptimeRobot) ping `/health/` every few
+    minutes to keep the Render Free Web Service awake without waking up Neon
+    PostgreSQL or consuming Neon's free compute hours.
+    """
+    return JsonResponse({'status': 'ok'}, status=200)
 
 
 def dashboard_view(request: HttpRequest) -> HttpResponse:
